@@ -206,7 +206,7 @@ const server = http.createServer((req, res) => {
           if (recipientImage) job.recipientImage = recipientImage; // ★ อัปเดตรูปเฉพาะเมื่อมีค่าใหม่ ไม่ทับด้วย null
           job.message = message || null;
           if (job.status === 'done' || job.status === 'error') job.doneAt = Date.now(); // ★ รีเฟรชทุกครั้งที่ถึง terminal state ไม่ใช่แค่ครั้งแรก
-          console.log(`[Done] ${id} → ${status} | ${recipientName || ''}${recipientImage ? ' [+รูป]' : ''}`);
+          console.log(`[Done] ${id} → ${status} | ${recipientName || ''}${recipientImage ? ' [+รูป]' : ''}${nextStatus === 'error' && message ? ' | msg=' + message : ''}`);
 
           // ★ ส่งผลกลับไปหา "ผู้ส่ง" (sentBy) แบบ real-time ผ่าน WS
           // ฝั่ง BO (KBiz BankLookup) ต้อง register ด้วยชื่อเดียวกับ "myName" ที่ใช้ส่ง (sentBy)
