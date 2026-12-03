@@ -1,4 +1,4 @@
-// ===== savebank-server — server.js (v2.2: broadcast results back to sender + no-silent-expiry + hardening) =====
+// ===== savebank-server — server.js (v2.3: API key + input hardening + broadcast results back to sender) =====
 // รองรับทั้ง:
 //   KBiz AutoFill v11        → /api/send, /api/poll/:name, /api/done/:id, /api/status
 //   KBiz BankLookup (BO)     → /api/send, /api/status, WS register (รับผลกลับ real-time)
@@ -26,6 +26,19 @@ const JOB_MAX_AGE = 900000; // 15 นาที
 const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5MB — กัน request ก้อนใหญ่/ไม่จบทำ memory หมด
 const MAX_PENDING_JOBS = 500; // กันโดนยิง /api/send รัวๆ จน jobs Map โตไม่จำกัด
 const ALLOWED_DONE_STATUS = ['processing', 'done', 'error'];
+// ★ รูปต้องเป็น data:image แบบ base64 เท่านั้น — ค่านี้ถูกส่งต่อไปแสดงในหน้าเว็บหลังบ้าน
+const IMAGE_DATA_URL = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+
+// ★ รหัสเชื่อมต่อ: ตั้งตัวแปร API_KEY บน server แล้ว ทุก /api และการ register WebSocket ต้องส่งรหัสตรงกัน
+// ยังไม่ตั้ง = เปิดให้ใช้เหมือนเดิม (เพื่อให้อัปเดต server ก่อน แล้วค่อยใส่รหัสที่ extension ได้)
+const API_KEY = String(process.env.API_KEY || '').trim();
+
+function keyOk(given) {
+  if (!API_KEY) return true;
+  const a = Buffer.from(String(given || ''));
+  const b = Buffer.from(API_KEY);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
 function isValidStr(v, maxLen) { return typeof v === 'string' && v.length > 0 && v.length <= maxLen; }
 function isOptionalStr(v, maxLen) { return v === undefined || v === null || v === '' || isValidStr(v, maxLen); }
@@ -107,14 +120,33 @@ function scheduleExpiry(job) {
 }
 
 // ===== HTTP =====
+// ★ request ที่ผิดรูป (เช่น URL encode ไม่ครบ) ต้องได้ 400 ไม่ใช่ทำให้ทั้ง process ล้มแล้วคิวในหน่วยความจำหายหมด
 const server = http.createServer((req, res) => {
+  try {
+    handleRequest(req, res);
+  } catch (e) {
+    console.log('[HTTP] bad request:', e.message);
+    if (!res.headersSent) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, success: false, error: 'Bad request' }));
+    }
+  }
+});
+
+function handleRequest(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Api-Key');
 
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
   const url = req.url.split('?')[0];
+
+  if (url.startsWith('/api/') && !keyOk((req.headers || {})['x-api-key'])) {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, success: false, error: 'รหัสเชื่อมต่อ (API Key) ไม่ถูกต้อง' }));
+    return;
+  }
 
   // ─── GET /api/status ───────────────────────────────────────────────
   if (req.method === 'GET' && url === '/api/status') {
@@ -170,6 +202,11 @@ const server = http.createServer((req, res) => {
           res.end(JSON.stringify({ ok: false, error: 'Invalid field types' }));
           return;
         }
+        if (recipientImage && !IMAGE_DATA_URL.test(recipientImage)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Invalid image data' }));
+          return;
+        }
         const job = jobs.get(id);
         if (!job) {
           res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -192,8 +229,9 @@ const server = http.createServer((req, res) => {
           }
           // ★ กัน 'done' ที่ retry ซ้ำ (ไม่มีอะไรใหม่ เช่น KBiz AutoFill ไม่เห็น response ครั้งแรกแล้วยิงซ้ำ)
           // ไปส่ง WS ซ้ำ/ตั้ง timer ลบซ้ำโดยไม่จำเป็น
+          // ยกเว้นรายงาน 'จับรูปไม่สำเร็จ' — ชื่อเดิมก็จริง แต่เป็นข้อมูลใหม่ที่ผู้ส่งต้องรู้ ไม่งั้นหน้าจอรอรูปค้าง
           if (job.status === 'done' && nextStatus === 'done' && !recipientImage &&
-              (recipientName || null) === job.recipientName) {
+              phase !== 'image_failed' && (recipientName || null) === job.recipientName) {
             res.writeHead(200, { 'Content-Type':'application/json' });
             res.end(JSON.stringify({ok:true})); return;
           }
@@ -355,7 +393,7 @@ const server = http.createServer((req, res) => {
   }
 
   res.writeHead(404); res.end('Not found');
-});
+}
 
 // ===== WebSocket =====
 const wss = new WebSocketServer({ server });
@@ -373,6 +411,12 @@ wss.on('connection', (ws) => {
       }
 
       if (msg.type === 'register') {
+        if (!keyOk(msg.key)) {
+          console.log('[WS] register rejected: wrong or missing API key');
+          ws.send(JSON.stringify({ type: 'error', reason: 'unauthorized' }));
+          ws.close();
+          return;
+        }
         if (!msg.name) {
           console.log('[WS] register received with missing/empty name — ignored');
           ws.send(JSON.stringify({ type: 'error', reason: 'register requires a non-empty name' }));
@@ -437,5 +481,6 @@ setInterval(() => {
 }, 300000);
 
 server.listen(PORT, () => {
-  console.log(`✅ savebank-server (v2.2 — realtime result relay + no-silent-expiry + hardening) running on port ${PORT}`);
+  console.log(`✅ savebank-server (v2.3 — API key + hardening) running on port ${PORT}`);
+  console.log(API_KEY ? '🔒 API_KEY ตั้งแล้ว — ต้องใช้รหัสเชื่อมต่อ' : '⚠️ ยังไม่ตั้ง API_KEY — ใครรู้ URL ก็ใช้งานได้');
 });
